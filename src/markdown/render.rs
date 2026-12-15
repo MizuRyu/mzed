@@ -20,7 +20,7 @@ pub enum LineBreaks {
     Commonmark,
 }
 
-fn markdown_options() -> Options {
+pub(super) fn markdown_options() -> Options {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
