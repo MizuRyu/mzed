@@ -7,6 +7,8 @@
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 
+use super::cjk_emphasis;
+
 /// A single heading in the table of contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TocEntry {
@@ -80,7 +82,10 @@ pub fn toc(input: &str) -> Vec<TocEntry> {
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_FOOTNOTES);
 
-    let parser = Parser::new_ext(input, options);
+    // why: same emphasis rules as `render`, or a heading it shows in bold
+    // would keep its `**` here.
+    let input = cjk_emphasis::relax_flanking(input, options);
+    let parser = Parser::new_ext(&input, options);
 
     let mut entries: Vec<TocEntry> = Vec::new();
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -93,7 +98,10 @@ pub fn toc(input: &str) -> Vec<TocEntry> {
                 cur_level = Some(level_to_u8(level));
                 cur_text.clear();
             }
-            Event::Text(t) | Event::Code(t) if cur_level.is_some() => {
+            Event::Text(t) if cur_level.is_some() => {
+                cur_text.push_str(&cjk_emphasis::strip_marker(t));
+            }
+            Event::Code(t) if cur_level.is_some() => {
                 cur_text.push_str(&t);
             }
             Event::End(TagEnd::Heading(_)) => {
