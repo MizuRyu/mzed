@@ -1,10 +1,10 @@
 //! Table-of-contents extraction and heading slug generation.
 //!
-//! `slugify` turns heading text into a URL anchor; `toc` walks the markdown and
-//! returns one entry per heading. Both are shared with `render`, which uses the
-//! same slug logic to emit `<h2 id="…">` so anchors line up with the ToC links.
+//! `slugify` turns heading text into a URL anchor and `unique_anchor` keeps it
+//! unique within a document. `render` applies both as it emits each
+//! `<h2 id="…">` and records the [`TocEntry`] in the same step.
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::HeadingLevel;
 use std::collections::HashMap;
 
 /// A single heading in the table of contents.
@@ -56,7 +56,7 @@ pub fn unique_anchor(base: &str, counts: &mut HashMap<String, usize>) -> String 
     anchor
 }
 
-fn level_to_u8(level: HeadingLevel) -> u8 {
+pub(super) fn level_to_u8(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
         HeadingLevel::H2 => 2,
@@ -67,48 +67,11 @@ fn level_to_u8(level: HeadingLevel) -> u8 {
     }
 }
 
-/// Extract the table of contents from markdown.
-///
-/// Anchors are generated with the same slug + de-duplication rules that
-/// `render` applies, so a ToC link `#anchor` always finds its heading.
+/// The table of contents [`render_document`](super::render::render_document)
+/// builds for `input`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn toc(input: &str) -> Vec<TocEntry> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    options.insert(Options::ENABLE_FOOTNOTES);
-
-    let parser = Parser::new_ext(input, options);
-
-    let mut entries: Vec<TocEntry> = Vec::new();
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    let mut cur_level: Option<u8> = None;
-    let mut cur_text = String::new();
-
-    for event in parser {
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                cur_level = Some(level_to_u8(level));
-                cur_text.clear();
-            }
-            Event::Text(t) | Event::Code(t) if cur_level.is_some() => {
-                cur_text.push_str(&t);
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(level) = cur_level.take() {
-                    let text = cur_text.trim().to_string();
-                    let anchor = unique_anchor(&slugify(&text), &mut counts);
-                    entries.push(TocEntry {
-                        level,
-                        text,
-                        anchor,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    entries
+    super::render::render_document(input, false, super::render::LineBreaks::default()).1
 }
 
 #[cfg(test)]
@@ -190,16 +153,15 @@ mod tests {
                 ["概要-1", "概要", "概要-2"],
             ),
         ] {
-            let anchors: Vec<String> = toc(md).into_iter().map(|e| e.anchor).collect();
+            let (html, entries) = crate::markdown::render_document(md, false, Default::default());
+            let anchors: Vec<&str> = entries.iter().map(|e| e.anchor.as_str()).collect();
+            let ids: Vec<&str> = html
+                .split(" id=\"")
+                .skip(1)
+                .map(|rest| &rest[..rest.find('"').unwrap()])
+                .collect();
             assert_eq!(anchors, expected, "{md:?}");
-            let html = crate::markdown::render_with(md, false, Default::default());
-            for anchor in expected {
-                assert_eq!(
-                    html.matches(&format!("id=\"{anchor}\"")).count(),
-                    1,
-                    "{html}"
-                );
-            }
+            assert_eq!(ids, expected, "{md:?}");
         }
     }
 
