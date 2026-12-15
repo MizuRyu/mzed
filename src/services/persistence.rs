@@ -530,6 +530,36 @@ mod tests {
         dir.join("blocker").join(name)
     }
 
+    /// Wait for a detached write of `path` to land on disk, failing the test
+    /// once `limit` passes.
+    fn wait_for_landed(path: &Path, limit: Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} did not land within {limit:?}",
+                path.display()
+            );
+            thread::yield_now();
+        }
+    }
+
+    // A write that never lands (a full temp disk) must fail the test, not
+    // spin it forever short of the checks that follow.
+    #[test]
+    fn waiting_for_a_write_that_never_lands_fails_instead_of_hanging() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("never");
+        let (done, finished) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let waited = std::panic::catch_unwind(|| {
+                wait_for_landed(&missing, Duration::from_millis(50));
+            });
+            let _ = done.send(waited.is_err());
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
     fn spawn_thread(work: Box<dyn FnOnce() + Send>) {
         thread::spawn(work);
     }
@@ -636,9 +666,7 @@ mod tests {
                     runtime.spawn(async move { writer.write(target, b"lost".to_vec()).await });
                 runtime.block_on(tokio::task::yield_now());
                 queue.write_detached(landed.clone(), Vec::new());
-                while !landed.exists() {
-                    thread::yield_now();
-                }
+                wait_for_landed(&landed, Duration::from_secs(10));
                 spawn_thread(work)
             },
         );
@@ -680,9 +708,7 @@ mod tests {
         queue.write_detached(unwritable(dir.path(), "pins.json"), b"lost".to_vec());
         let landed = dir.path().join("landed");
         queue.write_detached(landed.clone(), Vec::new());
-        while !landed.exists() {
-            thread::yield_now();
-        }
+        wait_for_landed(&landed, Duration::from_secs(10));
         let release = stall_writer(&queue);
 
         let flushed = queue.flush(Duration::from_millis(50));
