@@ -5,9 +5,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-static WRITE_QUEUE: OnceLock<std::sync::mpsc::Sender<WriteRequest>> = OnceLock::new();
+static WRITE_QUEUE: OnceLock<std::sync::mpsc::Sender<Job>> = OnceLock::new();
+
+enum Job {
+    Write(WriteRequest),
+    /// Answered once every job queued before it is done.
+    Flush(std::sync::mpsc::Sender<()>),
+}
 
 struct WriteRequest {
     path: PathBuf,
@@ -81,7 +88,7 @@ pub(crate) async fn atomic_write_queued(path: PathBuf, contents: Vec<u8>) -> Res
         done,
     };
     write_queue()
-        .send(request)
+        .send(Job::Write(request))
         .context("failed to enqueue persistence write")?;
     result
         .await
@@ -97,20 +104,41 @@ pub(crate) fn atomic_write_detached(path: PathBuf, contents: Vec<u8>) {
         contents,
         done,
     };
-    if write_queue().send(request).is_err() {
+    if write_queue().send(Job::Write(request)).is_err() {
         crate::logging::app("persistence: write worker gone, dropped a write");
     }
 }
 
-fn write_queue() -> &'static std::sync::mpsc::Sender<WriteRequest> {
+/// Block until every write queued so far has reached disk, or `timeout`
+/// passes. Returns whether the queue drained. For the quit path: the process
+/// exits right after, taking the writer thread and anything still queued.
+pub(crate) fn flush(timeout: Duration) -> bool {
+    let Some(queue) = WRITE_QUEUE.get() else {
+        return true;
+    };
+    let (done, drained) = std::sync::mpsc::channel();
+    if queue.send(Job::Flush(done)).is_err() {
+        return false;
+    }
+    drained.recv_timeout(timeout).is_ok()
+}
+
+fn write_queue() -> &'static std::sync::mpsc::Sender<Job> {
     WRITE_QUEUE.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<WriteRequest>();
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("mzed-persistence-writer".into())
             .spawn(move || {
-                for request in rx {
-                    let result = atomic_write(&request.path, &request.contents);
-                    let _ = request.done.send(result);
+                for job in rx {
+                    match job {
+                        Job::Write(request) => {
+                            let result = atomic_write(&request.path, &request.contents);
+                            let _ = request.done.send(result);
+                        }
+                        Job::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
                 }
             })
             .expect("spawn persistence writer");
@@ -269,5 +297,82 @@ mod tests {
             let contents = fs::read_to_string(path).unwrap();
             assert_eq!(contents, r#"{"value":19}"#);
         });
+    }
+
+    /// Runs `scenario` in a child copy of this test binary that flushes and
+    /// then exits, the way mzed's quit hook runs right before NSApp's
+    /// terminate ends the process, and returns the directory it wrote into.
+    fn run_then_exit(test_name: &str, scenario: fn(&Path)) -> tempfile::TempDir {
+        const CHILD_DIR: &str = "MZED_PERSISTENCE_EXIT_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            scenario(Path::new(&dir));
+            assert!(flush(Duration::from_secs(30)));
+            std::process::exit(0);
+        }
+        let dir = tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test_name, "--exact", "--test-threads=1"])
+            .env(CHILD_DIR, dir.path())
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        dir
+    }
+
+    #[test]
+    fn detached_writes_land_before_exit() {
+        let dir = run_then_exit(
+            "services::persistence::tests::detached_writes_land_before_exit",
+            |dir| {
+                for value in 0..20u32 {
+                    atomic_write_detached(
+                        dir.join("pins.json"),
+                        format!(r#"{{"value":{value}}}"#).into_bytes(),
+                    );
+                }
+            },
+        );
+        let contents = fs::read_to_string(dir.path().join("pins.json")).unwrap_or_default();
+        assert_eq!(contents, r#"{"value":19}"#);
+    }
+
+    #[test]
+    fn slow_write_lands_before_exit() {
+        let dir = run_then_exit(
+            "services::persistence::tests::slow_write_lands_before_exit",
+            |dir| atomic_write_detached(dir.join("state.json"), vec![b'x'; 64 << 20]),
+        );
+        let len = fs::metadata(dir.path().join("state.json")).map_or(0, |m| m.len());
+        assert_eq!(len, 64 << 20);
+    }
+
+    #[test]
+    fn write_after_a_failed_write_lands_before_exit() {
+        let dir = run_then_exit(
+            "services::persistence::tests::write_after_a_failed_write_lands_before_exit",
+            |dir| {
+                fs::write(dir.join("blocker"), b"not a directory").unwrap();
+                atomic_write_detached(dir.join("blocker").join("pins.json"), b"lost".to_vec());
+                atomic_write_detached(dir.join("pins.json"), b"kept".to_vec());
+            },
+        );
+        let contents = fs::read_to_string(dir.path().join("pins.json")).unwrap_or_default();
+        assert_eq!(contents, "kept");
+    }
+
+    #[test]
+    fn flush_gives_up_after_its_timeout() {
+        let dir = tempdir().unwrap();
+        for index in 0..32 {
+            atomic_write_detached(dir.path().join(format!("{index}.json")), vec![0; 1 << 20]);
+        }
+
+        let started = std::time::Instant::now();
+        let drained = flush(Duration::from_millis(1));
+
+        assert!(!drained);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(flush(Duration::from_secs(30)));
     }
 }
