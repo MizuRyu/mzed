@@ -677,11 +677,11 @@ allowlist 方式で再構築する安全な生 HTML サブセット（`<img>` / 
 
 | 項目 | 内容 |
 |---|---|
-| **前提** | mzed 起動中。md を 2 つ以上タブで開いている |
-| **手順** | 1. `mzed --pin a.md` の直後に Cmd+Q する。2. 再起動して、タブを開いたまま Cmd+W で最後のタブを閉じ（ウィンドウ退場）、すぐ Cmd+Q する。3. 再起動する |
-| **期待結果** | 1. 再起動後に `a.md` のピンが残っている（`pins.json` に載っている）。2〜3. 退場直前に開いていたタブが復元される。Cmd+Q は 2 秒以上固まらない |
-| **備考** | 守るのは書き込みキューに積み終えた保存だけ。タブを開いて 300ms 以内の Cmd+Q は、デバウンス中のため保存されない（→ 07 の「ウィンドウの退場」） |
-| **自動化済み** | `src/services/persistence.rs` の `detached_writes_land_before_exit`・`slow_write_lands_before_exit`・`write_after_a_failed_write_lands_before_exit`・`flush_gives_up_after_its_timeout`（終了フックの配線自体は手動で確認） |
+| **前提** | mzed 起動中。md を 2 つ以上タブで開いている。`~/Library/Logs/mzed/mzed.log` の末尾を控えておく |
+| **手順** | 1. `mzed --pin a.md` を実行し、ピン一覧に `a.md` が出たら（この時点で書き込みはキューに積まれている）すぐ Cmd+Q する。2. 再起動し、最後にタブを開いてから 1 秒以上待つ（保存待ちの 300ms を越える）。3. Cmd+W で最後のタブを閉じ、ウィンドウが消えたらすぐ Cmd+Q する。4. 再起動する |
+| **期待結果** | 1. 再起動後に `a.md` のピンが残っている（`pins.json` に載っている）。3〜4. 退場直前に開いていたタブが復元される。どの Cmd+Q も 2.25 秒以上固まらない。`mzed.log` に `persistence:` の行が増えていない |
+| **備考** | 手動では「書き込みが終わる前に終了する」時間幅が数 ms しかなく、修正の有無はこの TC では判別できない（判別は下の自動テストが担う）。この TC は配線（終了時に固まらず保存が残る）の確認。タブを開いて 300ms 以内の Cmd+Q は、デバウンス中でキューに無いため保存されない（→ 07 の「ウィンドウの退場」） |
+| **自動化済み** | `src/services/persistence.rs` の `detached_writes_land_before_exit`・`slow_write_lands_before_exit`・`write_after_a_failed_write_lands_before_exit`・`flush_gives_up_after_its_timeout`・`flush_reports_a_detached_write_that_failed`・`flush_reports_an_awaited_write_that_failed_while_exiting`・`flush_before_exit_returns_even_if_reporting_hangs`（終了フックの配線自体は手動で確認） |
 
 ---
 
