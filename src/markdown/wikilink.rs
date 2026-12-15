@@ -11,8 +11,10 @@
 //! `![alt](path)` so they ride the existing `post_process` data-URL pipeline;
 //! non-image embeds (e.g. `![[note.md]]`) are left unchanged.
 
+use pulldown_cmark::{Event, Parser, Tag};
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 /// Sentinel href placed in unresolved wikilinks so `post_process` can
@@ -287,6 +289,7 @@ fn escape_url(s: &str) -> String {
 /// - Unresolved: `[alias](`[`UNRESOLVED_SENTINEL`]`)` so `post_process` can
 ///   convert the rendered `<a>` into a styled `<span>`.
 /// - Embed wikilinks `![[...]]`: left unchanged (out of scope for v1).
+/// - Inside code (fenced / indented blocks, inline spans): left unchanged.
 pub fn preprocess_wikilinks(source: &str, base_dir: &Path, roots: &[PathBuf]) -> String {
     if !source.contains("[[") {
         return source.to_string();
@@ -296,6 +299,8 @@ pub fn preprocess_wikilinks(source: &str, base_dir: &Path, roots: &[PathBuf]) ->
     let mut rest = source;
     let mut closes = CloseScanner::new(source);
     let resolver = Resolver::new(roots);
+    let code = code_ranges(source);
+    let mut next_code = 0;
 
     while !rest.is_empty() {
         // Advance to the next `[` or `!`.
@@ -314,6 +319,18 @@ pub fn preprocess_wikilinks(source: &str, base_dir: &Path, roots: &[PathBuf]) ->
         // ── Embed `![[…]]`. Image embeds become standard Markdown images;
         //    everything else (e.g. `![[note.md]]`) passes through unchanged. ──
         let pos = source.len() - rest.len();
+
+        // why: code is literal text; rewriting it corrupts e.g. Mermaid's
+        // subroutine node `D[[label]]`.
+        while code.get(next_code).is_some_and(|r| r.end <= pos) {
+            next_code += 1;
+        }
+        if let Some(r) = code.get(next_code).filter(|r| r.start <= pos) {
+            out.push_str(&source[pos..r.end]);
+            rest = &source[r.end..];
+            continue;
+        }
+
         if rest.starts_with("![[") {
             if let Some((close_at, has_bracket)) = closes.find(pos + 3) {
                 let close = close_at - pos - 3;
@@ -355,6 +372,17 @@ pub fn preprocess_wikilinks(source: &str, base_dir: &Path, roots: &[PathBuf]) ->
     }
 
     out
+}
+
+/// Byte ranges of code in `source` (fenced and indented blocks, inline
+/// spans), in source order.
+fn code_ranges(source: &str) -> Vec<Range<usize>> {
+    Parser::new_ext(source, super::render::markdown_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, Event::Start(Tag::CodeBlock(_)) | Event::Code(_)).then_some(range)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -842,6 +870,50 @@ mod tests {
 
         let found = resolve_wikilink_path("dup", &root.join("sub/.."), &resolver);
         assert_eq!(found, Some(root.join("sub/dup.md")));
+    }
+
+    #[test]
+    fn フェンスコードブロック内の二重角括弧は変換しない() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("pic.png"), "x").unwrap();
+        for source in [
+            "```mermaid\nflowchart LR\n  A --> D[[Batch #nightly：集計]]\n```\n",
+            "```\n[[a]] ![[pic.png]]\n```\n",
+            "~~~text\n[[a]]\n~~~\n",
+            "- 項目\n\n  ```\n  [[a]]\n  ```\n",
+        ] {
+            assert_eq!(pp(source, dir.path()), source);
+        }
+    }
+
+    #[test]
+    fn インデントコードブロック内の二重角括弧は変換しない() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("pic.png"), "x").unwrap();
+        let source = "段落\n\n    [[a]] ![[pic.png]]\n";
+        assert_eq!(pp(source, dir.path()), source);
+    }
+
+    #[test]
+    fn インラインコード内の二重角括弧は変換しない() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("pic.png"), "x").unwrap();
+        let source = "記法は `[[a]]` と ``![[pic.png]]`` です。\n";
+        assert_eq!(pp(source, dir.path()), source);
+    }
+
+    #[test]
+    fn コードの前後のwikilinkは変換する() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "").unwrap();
+        let out = pp(
+            "[[a]] `[[a]]` [[a]]\n\n```\n[[a]]\n```\n\n[[a]]\n",
+            dir.path(),
+        );
+        assert_eq!(
+            out,
+            "[a](a.md) `[[a]]` [a](a.md)\n\n```\n[[a]]\n```\n\n[a](a.md)\n"
+        );
     }
 
     #[test]
