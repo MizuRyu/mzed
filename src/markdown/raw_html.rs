@@ -144,6 +144,23 @@ pub(super) fn ends_with_allowed_tag(text: &str) -> bool {
     false
 }
 
+/// `text` (decoded) without the allow-listed tags `reconstruct_allowed`
+/// rebuilds as markup, so it reads like the rendered text.
+pub(super) fn strip_allowed_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if let Some((_, len)) = allowed_tag_at(&text[i..], false) {
+            i += len;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// True when the decoded text (leading whitespace ignored) starts with an
 /// allow-listed tag.
 pub(super) fn starts_with_allowed_tag(text: &str) -> bool {
