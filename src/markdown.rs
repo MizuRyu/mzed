@@ -4,6 +4,7 @@
 //! GitHub alerts pre-processing, and the GFM -> HTML pipeline.
 
 mod alerts;
+mod cjk_emphasis;
 mod frontmatter;
 mod post_process;
 mod raw_html;

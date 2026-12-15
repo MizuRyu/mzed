@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::toc::{slugify, unique_anchor};
-use super::{alerts, frontmatter, raw_html, security};
+use super::{alerts, cjk_emphasis, frontmatter, raw_html, security};
 use serde::{Deserialize, Serialize};
 
 /// How a single newline inside a paragraph is rendered.
@@ -31,8 +31,9 @@ pub(super) fn markdown_options() -> Options {
 
 /// Render Markdown to an HTML fragment.
 ///
-/// Pipeline: split YAML frontmatter, pre-process GitHub alerts, parse GFM, and
-/// turn fenced ```mermaid blocks into `<pre class="mermaid">` for the JS layer.
+/// Pipeline: split YAML frontmatter, pre-process GitHub alerts, relax emphasis
+/// flanking next to CJK text, parse GFM, and turn fenced ```mermaid blocks into
+/// `<pre class="mermaid">` for the JS layer.
 /// Other fenced code keeps pulldown-cmark's `<pre><code class="language-…">`,
 /// which highlight.js picks up in the WebView. Frontmatter, if any, is rendered
 /// as a collapsible table before the body.
@@ -44,6 +45,7 @@ pub fn render_with(input: &str, frontmatter_open: bool, line_breaks: LineBreaks)
     let options = markdown_options();
     let body = security::escape_user_html(&body, options);
     let (body, trusted_html) = alerts::preprocess_alerts(&body);
+    let body = cjk_emphasis::relax_flanking(&body, options);
 
     let parser = Parser::new_ext(&body, options);
 
@@ -66,6 +68,7 @@ pub fn render_with(input: &str, frontmatter_open: bool, line_breaks: LineBreaks)
             {
                 Event::Text(t)
             }
+            Event::Text(t) => Event::Text(cjk_emphasis::strip_marker(t)),
             other => other,
         };
         match event {
