@@ -5,7 +5,7 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::toc::{slugify, unique_anchor};
+use super::toc::{level_to_u8, slugify, unique_anchor, TocEntry};
 use super::{alerts, frontmatter, raw_html, security};
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +39,19 @@ fn markdown_options() -> Options {
 /// `frontmatter_open` renders the Metadata disclosure expanded instead of
 /// collapsed (config `frontmatter_default_open`).
 /// `line_breaks` decides how a single newline inside a paragraph renders.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_with(input: &str, frontmatter_open: bool, line_breaks: LineBreaks) -> String {
+    render_document(input, frontmatter_open, line_breaks).0
+}
+
+/// [`render_with`], plus the table of contents of the headings it emitted.
+/// One pass names both, so every ToC anchor is the `id` of the heading at the
+/// same position: same frontmatter split, same escaping, same text.
+pub fn render_document(
+    input: &str,
+    frontmatter_open: bool,
+    line_breaks: LineBreaks,
+) -> (String, Vec<TocEntry>) {
     let (front, body) = frontmatter::split_frontmatter(input);
     let options = markdown_options();
     let body = security::escape_user_html(&body, options);
@@ -52,8 +64,9 @@ pub fn render_with(input: &str, frontmatter_open: bool, line_breaks: LineBreaks)
 
     // Heading id injection: buffer a heading's inner events until its end so we
     // can derive the slug from the full text, then emit a raw <hN id="…"> open
-    // tag. Anchors are de-duplicated exactly like `toc`, so links line up.
+    // tag. The ToC entry is recorded here too, so its anchor is this id.
     let mut anchor_counts: HashMap<String, usize> = HashMap::new();
+    let mut toc: Vec<TocEntry> = Vec::new();
     let mut heading: Option<(pulldown_cmark::HeadingLevel, Vec<Event>, String)> = None;
 
     for event in parser {
@@ -87,7 +100,13 @@ pub fn render_with(input: &str, frontmatter_open: bool, line_breaks: LineBreaks)
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((level, inner, text)) = heading.take() {
-                    let anchor = unique_anchor(&slugify(text.trim()), &mut anchor_counts);
+                    let text = text.trim();
+                    let anchor = unique_anchor(&slugify(text), &mut anchor_counts);
+                    toc.push(TocEntry {
+                        level: level_to_u8(level),
+                        text: text.to_string(),
+                        anchor: anchor.clone(),
+                    });
                     events.push(Event::Start(Tag::Heading {
                         level,
                         id: Some(anchor.into()),
@@ -123,7 +142,7 @@ pub fn render_with(input: &str, frontmatter_open: bool, line_breaks: LineBreaks)
         out.push_str(&frontmatter::frontmatter_to_html(&front, frontmatter_open));
     }
     html::push_html(&mut out, events.into_iter());
-    out
+    (out, toc)
 }
 
 /// Turn each `SoftBreak` into a `HardBreak`, except next to an allow-listed raw

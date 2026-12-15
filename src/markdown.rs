@@ -13,8 +13,12 @@ mod toc;
 mod wikilink;
 
 pub use post_process::post_process;
-pub use render::{render_with, LineBreaks};
-pub use toc::{toc, TocEntry};
+#[cfg(test)]
+pub use render::render_with;
+pub use render::{render_document, LineBreaks};
+#[cfg(test)]
+pub use toc::toc;
+pub use toc::TocEntry;
 pub use wikilink::preprocess_wikilinks;
 
 /// Normalize a source file before Markdown processing:

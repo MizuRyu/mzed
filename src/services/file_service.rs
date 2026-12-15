@@ -206,10 +206,10 @@ pub(crate) fn load_document(
         &[("input_bytes", normalized.len().to_string())],
         || markdown::preprocess_wikilinks(&normalized, base, &allowed_roots),
     );
-    let rendered = crate::perf::measure(
+    let (rendered, toc) = crate::perf::measure(
         "markdown.render",
         &[("input_bytes", source_for_render.len().to_string())],
-        || markdown::render_with(&source_for_render, frontmatter_open, line_breaks),
+        || markdown::render_document(&source_for_render, frontmatter_open, line_breaks),
     );
     let rendered_html = crate::perf::measure(
         "markdown.post_process",
@@ -228,11 +228,6 @@ pub(crate) fn load_document(
         "markdown.find_index",
         &[("input_bytes", normalized.len().to_string())],
         || normalized.to_lowercase(),
-    );
-    let toc = crate::perf::measure(
-        "markdown.toc",
-        &[("input_bytes", normalized.len().to_string())],
-        || markdown::toc(&normalized),
     );
 
     DocumentSnapshot {
@@ -522,6 +517,44 @@ mod tests {
 
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>"));
+    }
+
+    /// Heading ids in the order the rendered HTML carries them.
+    fn heading_ids(html: &str) -> Vec<String> {
+        html.split("<h")
+            .skip(1)
+            .filter_map(|tag| tag.get(1..)?.strip_prefix(" id=\""))
+            .filter_map(|rest| Some(rest[..rest.find('"')?].to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn tocのn番目のアンカーは本文のn番目の見出しidと一致する() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.md"), "").unwrap();
+        for source in [
+            "## [[a|別名]]\n\n## a 別名\n\n## 別名\n",
+            "---\ntitle: x\n# 概要-1\n---\n## 概要\n\n## 概要\n",
+            "## 概要\n\n## 概要\n\n## 概要-1\n\n## 概要-1\n",
+        ] {
+            let file = dir.path().join("doc.md");
+            fs::write(&file, source).unwrap();
+
+            let snapshot = load_document(
+                Some(file),
+                &[dir.path().to_path_buf()],
+                false,
+                LineBreaks::default(),
+            );
+
+            let anchors: Vec<String> = snapshot.toc().iter().map(|e| e.anchor.clone()).collect();
+            let ids = heading_ids(snapshot.rendered_html());
+            assert_eq!(anchors, ids, "{source:?}");
+            let mut unique = ids.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(unique.len(), ids.len(), "{source:?}");
+        }
     }
 
     #[test]
