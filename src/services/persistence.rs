@@ -3,17 +3,40 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static WRITE_QUEUE: OnceLock<std::sync::mpsc::Sender<Job>> = OnceLock::new();
+/// Set by [`flush`]. From then on the UI that shows an awaited write's error
+/// no longer runs, so every failure is kept for the flush to report.
+static EXITING: AtomicBool = AtomicBool::new(false);
+/// How many unheard failures the writer keeps; past this only a count.
+const KEPT_FAILURES: usize = 16;
+/// Time [`flush_before_exit`] grants `report` on top of the flush timeout.
+const REPORT_GRACE: Duration = Duration::from_millis(250);
 
 enum Job {
     Write(WriteRequest),
-    /// Answered once every job queued before it is done.
-    Flush(std::sync::mpsc::Sender<()>),
+    /// Answered with the failures nobody else heard of, once every job queued
+    /// before it is done.
+    Flush(std::sync::mpsc::Sender<Vec<String>>),
+    /// Holds the writer until the sender side is dropped or sends.
+    #[cfg(test)]
+    Stall(std::sync::mpsc::Receiver<()>),
+}
+
+/// The outcome of [`flush`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Flushed {
+    /// Every write queued before the flush landed.
+    Done,
+    /// The queue drained, but these writes failed and no caller took the error:
+    /// detached writes, and any write once exiting has begun.
+    Failed(Vec<String>),
+    /// The timeout passed with writes still queued.
+    TimedOut,
 }
 
 struct WriteRequest {
@@ -89,6 +112,7 @@ pub(crate) async fn atomic_write_queued(path: PathBuf, contents: Vec<u8>) -> Res
     };
     write_queue()
         .send(Job::Write(request))
+        .ok()
         .context("failed to enqueue persistence write")?;
     result
         .await
@@ -110,17 +134,45 @@ pub(crate) fn atomic_write_detached(path: PathBuf, contents: Vec<u8>) {
 }
 
 /// Block until every write queued so far has reached disk, or `timeout`
-/// passes. Returns whether the queue drained. For the quit path: the process
-/// exits right after, taking the writer thread and anything still queued.
-pub(crate) fn flush(timeout: Duration) -> bool {
+/// passes. For the quit path: the process exits right after, taking the
+/// writer thread and anything still queued.
+pub(crate) fn flush(timeout: Duration) -> Flushed {
     let Some(queue) = WRITE_QUEUE.get() else {
-        return true;
+        return Flushed::Done;
     };
+    EXITING.store(true, Ordering::Relaxed);
+    let worker_gone = || Flushed::Failed(vec!["persistence write worker stopped".into()]);
     let (done, drained) = std::sync::mpsc::channel();
     if queue.send(Job::Flush(done)).is_err() {
-        return false;
+        return worker_gone();
     }
-    drained.recv_timeout(timeout).is_ok()
+    match drained.recv_timeout(timeout) {
+        Ok(failures) if failures.is_empty() => Flushed::Done,
+        Ok(failures) => Flushed::Failed(failures),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Flushed::TimedOut,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker_gone(),
+    }
+}
+
+/// [`flush`], then hand the outcome to `report`, returning within `timeout`
+/// plus [`REPORT_GRACE`] however long `report` takes. Reporting (logging to
+/// disk) has no time limit of its own, and a stalled disk must not hang quit.
+pub(crate) fn flush_before_exit(timeout: Duration, report: impl FnOnce(Flushed) + Send + 'static) {
+    let (finished, returned) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("mzed-exit-flush".into())
+        .spawn(move || {
+            report(flush(timeout));
+            let _ = finished.send(());
+        });
+    match spawned {
+        Ok(_) => {
+            let _ = returned.recv_timeout(timeout + REPORT_GRACE);
+        }
+        Err(_) => {
+            flush(timeout);
+        }
+    }
 }
 
 fn write_queue() -> &'static std::sync::mpsc::Sender<Job> {
@@ -129,14 +181,31 @@ fn write_queue() -> &'static std::sync::mpsc::Sender<Job> {
         std::thread::Builder::new()
             .name("mzed-persistence-writer".into())
             .spawn(move || {
+                let mut unheard = Vec::new();
+                let mut dropped = 0usize;
                 for job in rx {
                     match job {
                         Job::Write(request) => {
                             let result = atomic_write(&request.path, &request.contents);
-                            let _ = request.done.send(result);
+                            let error = result.as_ref().err().map(|e| format!("{e:#}"));
+                            let heard = request.done.send(result).is_ok();
+                            match error {
+                                Some(_) if heard && !EXITING.load(Ordering::Relaxed) => {}
+                                Some(_) if unheard.len() == KEPT_FAILURES => dropped += 1,
+                                Some(error) => unheard.push(error),
+                                None => {}
+                            }
                         }
                         Job::Flush(done) => {
-                            let _ = done.send(());
+                            if dropped > 0 {
+                                unheard.push(format!("{dropped} more failed writes"));
+                                dropped = 0;
+                            }
+                            let _ = done.send(std::mem::take(&mut unheard));
+                        }
+                        #[cfg(test)]
+                        Job::Stall(release) => {
+                            let _ = release.recv();
                         }
                     }
                 }
@@ -306,7 +375,7 @@ mod tests {
         const CHILD_DIR: &str = "MZED_PERSISTENCE_EXIT_DIR";
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             scenario(Path::new(&dir));
-            assert!(flush(Duration::from_secs(30)));
+            flush(Duration::from_secs(30));
             std::process::exit(0);
         }
         let dir = tempdir().unwrap();
@@ -361,18 +430,79 @@ mod tests {
         assert_eq!(contents, "kept");
     }
 
+    /// Hold the writer until the returned sender is dropped.
+    fn stall_writer() -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        write_queue().send(Job::Stall(held)).unwrap();
+        release
+    }
+
     #[test]
     fn flush_gives_up_after_its_timeout() {
-        let dir = tempdir().unwrap();
-        for index in 0..32 {
-            atomic_write_detached(dir.path().join(format!("{index}.json")), vec![0; 1 << 20]);
-        }
+        let release = stall_writer();
 
         let started = std::time::Instant::now();
-        let drained = flush(Duration::from_millis(1));
+        let outcome = flush(Duration::from_millis(50));
 
-        assert!(!drained);
+        assert_eq!(outcome, Flushed::TimedOut);
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(flush(Duration::from_secs(30)));
+        drop(release);
+        assert_eq!(flush(Duration::from_secs(30)), Flushed::Done);
+    }
+
+    #[test]
+    fn flush_reports_a_detached_write_that_failed() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("blocker"), b"not a directory").unwrap();
+        atomic_write_detached(
+            dir.path().join("blocker").join("pins.json"),
+            b"lost".to_vec(),
+        );
+
+        let Flushed::Failed(failures) = flush(Duration::from_secs(30)) else {
+            panic!("the failed write went unreported");
+        };
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("pins.json"), "{failures:?}");
+        assert_eq!(flush(Duration::from_secs(30)), Flushed::Done);
+    }
+
+    #[test]
+    fn flush_reports_an_awaited_write_that_failed_while_exiting() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("blocker"), b"not a directory").unwrap();
+        let release = stall_writer();
+        let target = dir.path().join("blocker").join("state.json");
+        // The UI task awaiting this never runs again once quitting starts.
+        let pending = runtime.spawn(atomic_write_queued(target, b"lost".to_vec()));
+        runtime.block_on(tokio::task::yield_now());
+
+        let outcome = std::thread::spawn(|| flush(Duration::from_secs(30)));
+        while !EXITING.load(Ordering::Relaxed) {
+            thread::yield_now();
+        }
+        drop(release);
+
+        assert!(matches!(outcome.join().unwrap(), Flushed::Failed(f) if f.len() == 1));
+        drop(pending);
+    }
+
+    #[test]
+    fn flush_before_exit_returns_even_if_reporting_hangs() {
+        let (returned, watchdog) = std::sync::mpsc::channel();
+        let release = stall_writer();
+        thread::spawn(move || {
+            flush_before_exit(Duration::from_millis(100), |_| loop {
+                thread::park();
+            });
+            let _ = returned.send(());
+        });
+
+        assert!(watchdog.recv_timeout(Duration::from_secs(2)).is_ok());
+        drop(release);
     }
 }

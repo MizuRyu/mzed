@@ -490,9 +490,16 @@ const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// process exits as soon as it returns, killing the writer thread with any
 /// queued tab or pin write still in it.
 fn flush_before_quit() {
-    if !services::persistence::flush(QUIT_FLUSH_TIMEOUT) {
-        logging::app("persistence: quit before queued writes finished");
-    }
+    use services::persistence::Flushed;
+    services::persistence::flush_before_exit(QUIT_FLUSH_TIMEOUT, |outcome| match outcome {
+        Flushed::Done => {}
+        Flushed::TimedOut => logging::app("persistence: quit before queued writes finished"),
+        Flushed::Failed(failures) => {
+            for failure in failures {
+                logging::app(format!("persistence: write failed: {failure}"));
+            }
+        }
+    });
 }
 
 /// `mzed --pin <file>...`: hand the pins to a running primary and exit, or,
