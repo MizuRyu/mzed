@@ -22,7 +22,13 @@ pub(super) const UNRESOLVED_SENTINEL: &str = "#__mdo-wiki-unresolved__";
 /// Alt-text side-channel prefix carrying an image embed's display width from
 /// this pre-processor to `post_process` (Markdown image syntax has no width).
 /// `post_process` turns `alt="mdo-width-400"` into `width="400"`.
-pub(super) const WIDTH_ALT_PREFIX: &str = "mdo-width-";
+const WIDTH_ALT_PREFIX: &str = "mdo-width-";
+
+/// The display width an embed's `alt` carries, when it is that side-channel.
+pub(super) fn embed_width(alt: &str) -> Option<&str> {
+    alt.strip_prefix(WIDTH_ALT_PREFIX)
+        .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// Image extensions eligible for `![[...]]` embed rewriting (case-insensitive).
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "svg"];

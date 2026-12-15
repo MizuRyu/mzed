@@ -185,11 +185,9 @@ pub fn post_process(html: &str, base_dir: &Path, allowed_roots: &[PathBuf]) -> S
         // (Markdown image syntax has no width). Promote it to a real `width`
         // attribute and clear the marker so it never shows as alt text.
         if let Some(alt) = el.get_attribute("alt") {
-            if let Some(w) = alt.strip_prefix(super::wikilink::WIDTH_ALT_PREFIX) {
-                if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) {
-                    el.set_attribute("width", w).ok();
-                    el.set_attribute("alt", "").ok();
-                }
+            if let Some(w) = super::wikilink::embed_width(&alt) {
+                el.set_attribute("width", w).ok();
+                el.set_attribute("alt", "").ok();
             }
         }
         Ok(())
