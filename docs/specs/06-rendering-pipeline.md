@@ -170,6 +170,8 @@ struct TocEntry {
 
 ToC は pulldown-cmark event から見出しを拾って構築する。WebView 側で再パースしない。
 
+見出しの `id` と ToC の `anchor` は同じ規則（`toc::unique_anchor`）で付ける。GitHub と同じく、同名の見出しは `slug`・`slug-1`・`slug-2`… と採番し、採番した名前が既に使われていれば次の番号へ進む（`## 概要`・`## 概要`・`## 概要-1` は `概要`・`概要-1`・`概要-1-1`）。1 文書の中で `id` は重複しない。
+
 ## WebView 側の処理
 
 ### Mermaid

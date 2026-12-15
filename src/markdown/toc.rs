@@ -41,20 +41,18 @@ pub fn slugify(text: &str) -> String {
 }
 
 /// Disambiguate repeated slugs the way GitHub does: `slug`, `slug-1`, `slug-2`…
-/// `counts` tracks how many times each base slug has been seen so far.
+/// skipping any of those an earlier heading already took (a heading literally
+/// titled `slug-1`). `counts` holds every anchor handed out, mapped to the last
+/// suffix tried for it as a base.
 pub fn unique_anchor(base: &str, counts: &mut HashMap<String, usize>) -> String {
-    let base = if base.is_empty() {
-        "section".to_string()
-    } else {
-        base.to_string()
-    };
-    let n = counts.entry(base.clone()).or_insert(0);
-    let anchor = if *n == 0 {
-        base.clone()
-    } else {
-        format!("{base}-{n}")
-    };
-    *n += 1;
+    let base = if base.is_empty() { "section" } else { base };
+    let mut anchor = base.to_string();
+    while counts.contains_key(&anchor) {
+        let n = counts.entry(base.to_string()).or_insert(0);
+        *n += 1;
+        anchor = format!("{base}-{n}");
+    }
+    counts.insert(anchor.clone(), 0);
     anchor
 }
 
@@ -178,6 +176,31 @@ mod tests {
         assert_eq!(entries[0].anchor, "概要");
         assert_eq!(entries[1].anchor, "概要-1");
         assert_eq!(entries[2].anchor, "概要-2");
+    }
+
+    #[test]
+    fn 採番した名前と同じ見出しがあってもアンカーが衝突しない() {
+        for (md, expected) in [
+            (
+                "## 概要\n\n## 概要\n\n## 概要-1\n",
+                ["概要", "概要-1", "概要-1-1"],
+            ),
+            (
+                "## 概要-1\n\n## 概要\n\n## 概要\n",
+                ["概要-1", "概要", "概要-2"],
+            ),
+        ] {
+            let anchors: Vec<String> = toc(md).into_iter().map(|e| e.anchor).collect();
+            assert_eq!(anchors, expected, "{md:?}");
+            let html = crate::markdown::render_with(md, false, Default::default());
+            for anchor in expected {
+                assert_eq!(
+                    html.matches(&format!("id=\"{anchor}\"")).count(),
+                    1,
+                    "{html}"
+                );
+            }
+        }
     }
 
     #[test]
