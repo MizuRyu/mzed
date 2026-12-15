@@ -545,6 +545,32 @@ mod tests {
     }
 
     #[test]
+    fn mermaidのサブルーチン記法はwikilinkにされず図のソースに残る() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.md");
+        fs::write(
+            &file,
+            "```mermaid\nflowchart LR\n  A --> D[[Batch #nightly：集計]]\n```\n",
+        )
+        .unwrap();
+
+        let snapshot = load_document(
+            Some(file),
+            &[dir.path().to_path_buf()],
+            false,
+            LineBreaks::default(),
+        );
+
+        assert!(
+            snapshot.rendered_html().contains(
+                "<pre class=\"mermaid\">flowchart LR\n  A --&gt; D[[Batch #nightly：集計]]\n</pre>"
+            ),
+            "got: {}",
+            snapshot.rendered_html()
+        );
+    }
+
+    #[test]
     fn loading_snapshot_matches_target_path_without_stale_source() {
         let file = PathBuf::from("/tmp/loading.md");
 
