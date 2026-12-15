@@ -491,13 +491,17 @@ const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// queued tab or pin write still in it.
 fn flush_before_quit() {
     use services::persistence::Flushed;
-    services::persistence::flush_before_exit(QUIT_FLUSH_TIMEOUT, |outcome| match outcome {
-        Flushed::Done => {}
-        Flushed::TimedOut => logging::app("persistence: quit before queued writes finished"),
-        Flushed::Failed(failures) => {
-            for failure in failures {
-                logging::app(format!("persistence: write failed: {failure}"));
+    services::persistence::flush_before_exit(QUIT_FLUSH_TIMEOUT, |outcome| {
+        let failures = match outcome {
+            Flushed::Done => return,
+            Flushed::TimedOut(failures) => {
+                logging::app("persistence: quit before queued writes finished");
+                failures
             }
+            Flushed::Failed(failures) => failures,
+        };
+        for failure in failures {
+            logging::app(format!("persistence: write failed: {failure}"));
         }
     });
 }

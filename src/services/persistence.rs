@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -16,9 +16,8 @@ const REPORT_GRACE: Duration = Duration::from_millis(250);
 
 enum Job {
     Write(WriteRequest),
-    /// Answered with the failures nobody else heard of, once every job queued
-    /// before it is done.
-    Flush(std::sync::mpsc::Sender<Vec<String>>),
+    /// Answered once every job queued before it is done.
+    Flush(std::sync::mpsc::Sender<()>),
     /// Holds the writer until the sender side is dropped or sends.
     #[cfg(test)]
     Stall(std::sync::mpsc::Receiver<()>),
@@ -32,8 +31,9 @@ pub(crate) enum Flushed {
     /// The queue drained, but these writes failed and no caller took the error:
     /// detached writes, and any write once exiting has begun.
     Failed(Vec<String>),
-    /// The timeout passed with writes still queued.
-    TimedOut,
+    /// The timeout passed with writes still queued. Carries the failures
+    /// recorded before then, as [`Flushed::Failed`] would.
+    TimedOut(Vec<String>),
 }
 
 struct WriteRequest {
@@ -48,10 +48,50 @@ struct WriteRequest {
 #[derive(Clone)]
 struct WriteQueue {
     jobs: std::sync::mpsc::Sender<Job>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
     /// Set once exiting begins. From then on the UI that shows an awaited
     /// write's error no longer runs, so every failure is kept for the flush
     /// to report.
-    exiting: Arc<AtomicBool>,
+    exiting: AtomicBool,
+    /// Kept outside the writer so a flush that times out behind a stalled
+    /// write still has the failures recorded before it.
+    unheard: Mutex<Unheard>,
+}
+
+/// Failures no caller took the error of, up to [`KEPT_FAILURES`].
+#[derive(Default)]
+struct Unheard {
+    kept: Vec<String>,
+    dropped: usize,
+}
+
+impl Shared {
+    fn unheard(&self) -> std::sync::MutexGuard<'_, Unheard> {
+        self.unheard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Unheard {
+    fn record(&mut self, failure: String) {
+        if self.kept.len() == KEPT_FAILURES {
+            self.dropped += 1;
+        } else {
+            self.kept.push(failure);
+        }
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        let mut failures = std::mem::take(&mut self.kept);
+        if self.dropped > 0 {
+            failures.push(format!("{} more failed writes", self.dropped));
+            self.dropped = 0;
+        }
+        failures
+    }
 }
 
 struct TemporaryFile {
@@ -143,32 +183,25 @@ fn global() -> &'static WriteQueue {
 impl WriteQueue {
     fn spawn() -> Self {
         let (jobs, rx) = std::sync::mpsc::channel::<Job>();
-        let exiting = Arc::new(AtomicBool::new(false));
-        let writer_exiting = Arc::clone(&exiting);
+        let shared = Arc::new(Shared::default());
+        let writer = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("mzed-persistence-writer".into())
             .spawn(move || {
-                let mut unheard = Vec::new();
-                let mut dropped = 0usize;
                 for job in rx {
                     match job {
                         Job::Write(request) => {
                             let result = atomic_write(&request.path, &request.contents);
                             let error = result.as_ref().err().map(|e| format!("{e:#}"));
                             let heard = request.done.send(result).is_ok();
-                            match error {
-                                Some(_) if heard && !writer_exiting.load(Ordering::Relaxed) => {}
-                                Some(_) if unheard.len() == KEPT_FAILURES => dropped += 1,
-                                Some(error) => unheard.push(error),
-                                None => {}
+                            if let Some(error) = error {
+                                if !heard || writer.exiting.load(Ordering::Relaxed) {
+                                    writer.unheard().record(error);
+                                }
                             }
                         }
                         Job::Flush(done) => {
-                            if dropped > 0 {
-                                unheard.push(format!("{dropped} more failed writes"));
-                                dropped = 0;
-                            }
-                            let _ = done.send(std::mem::take(&mut unheard));
+                            let _ = done.send(());
                         }
                         #[cfg(test)]
                         Job::Stall(release) => {
@@ -178,7 +211,7 @@ impl WriteQueue {
                 }
             })
             .expect("spawn persistence writer");
-        Self { jobs, exiting }
+        Self { jobs, shared }
     }
 
     async fn write(&self, path: PathBuf, contents: Vec<u8>) -> Result<()> {
@@ -212,17 +245,22 @@ impl WriteQueue {
     /// Block until every write queued so far has reached disk, or `timeout`
     /// passes.
     fn flush(&self, timeout: Duration) -> Flushed {
-        self.exiting.store(true, Ordering::Relaxed);
-        let worker_gone = || Flushed::Failed(vec!["persistence write worker stopped".into()]);
+        use std::sync::mpsc::RecvTimeoutError;
+        self.shared.exiting.store(true, Ordering::Relaxed);
         let (done, drained) = std::sync::mpsc::channel();
-        if self.jobs.send(Job::Flush(done)).is_err() {
-            return worker_gone();
-        }
-        match drained.recv_timeout(timeout) {
-            Ok(failures) if failures.is_empty() => Flushed::Done,
-            Ok(failures) => Flushed::Failed(failures),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Flushed::TimedOut,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => worker_gone(),
+        let drained = match self.jobs.send(Job::Flush(done)) {
+            Ok(()) => drained.recv_timeout(timeout),
+            Err(_) => Err(RecvTimeoutError::Disconnected),
+        };
+        let mut failures = self.shared.unheard().take();
+        match drained {
+            Ok(()) if failures.is_empty() => Flushed::Done,
+            Ok(()) => Flushed::Failed(failures),
+            Err(RecvTimeoutError::Timeout) => Flushed::TimedOut(failures),
+            Err(RecvTimeoutError::Disconnected) => {
+                failures.push("persistence write worker stopped".into());
+                Flushed::Failed(failures)
+            }
         }
     }
 
@@ -238,7 +276,7 @@ impl WriteQueue {
     ) {
         // why: set before the helper exists. A save failing while it starts
         // would otherwise count as heard by a UI task that never runs again.
-        self.exiting.store(true, Ordering::Relaxed);
+        self.shared.exiting.store(true, Ordering::Relaxed);
         let (handoff, handed) = std::sync::mpsc::channel::<R>();
         let (finished, returned) = std::sync::mpsc::channel();
         let queue = self.clone();
@@ -504,7 +542,7 @@ mod tests {
         let started = std::time::Instant::now();
         let outcome = queue.flush(Duration::from_millis(50));
 
-        assert_eq!(outcome, Flushed::TimedOut);
+        assert_eq!(outcome, Flushed::TimedOut(Vec::new()));
         assert!(started.elapsed() < Duration::from_millis(500));
         drop(release);
         assert_eq!(queue.flush(Duration::from_secs(30)), Flushed::Done);
@@ -541,7 +579,7 @@ mod tests {
 
         let flusher = queue.clone();
         let outcome = thread::spawn(move || flusher.flush(Duration::from_secs(30)));
-        while !queue.exiting.load(Ordering::Relaxed) {
+        while !queue.shared.exiting.load(Ordering::Relaxed) {
             thread::yield_now();
         }
         drop(release);
@@ -633,5 +671,27 @@ mod tests {
             matches!(&flushed, Ok(Flushed::Failed(f)) if f.len() == 1),
             "{flushed:?}"
         );
+    }
+
+    #[test]
+    fn flush_that_times_out_still_reports_earlier_failures() {
+        let queue = WriteQueue::spawn();
+        let dir = tempdir().unwrap();
+        queue.write_detached(unwritable(dir.path(), "pins.json"), b"lost".to_vec());
+        let landed = dir.path().join("landed");
+        queue.write_detached(landed.clone(), Vec::new());
+        while !landed.exists() {
+            thread::yield_now();
+        }
+        let release = stall_writer(&queue);
+
+        let flushed = queue.flush(Duration::from_millis(50));
+
+        assert!(
+            matches!(&flushed, Flushed::TimedOut(f) if f.len() == 1 && f[0].contains("pins.json")),
+            "{flushed:?}"
+        );
+        drop(release);
+        assert_eq!(queue.flush(Duration::from_secs(30)), Flushed::Done);
     }
 }
