@@ -558,6 +558,32 @@ mod tests {
     }
 
     #[test]
+    fn 目次の表示名は本文が装飾として描く印を含まない() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.png"), b"png").unwrap();
+        for (source, label) in [
+            ("## 図 ![[a.png|400]]\n", "図"),
+            ("## 図 ![[a.png|説明]]\n", "図 説明"),
+            ("## H<sub>2</sub>O\n", "H2O"),
+            ("## `<sub>` と <kbd>Esc</kbd>\n", "<sub> と Esc"),
+            ("## a <span>b</span>\n", "a <span>b</span>"),
+        ] {
+            let file = dir.path().join("doc.md");
+            fs::write(&file, source).unwrap();
+
+            let snapshot = load_document(
+                Some(file),
+                &[dir.path().to_path_buf()],
+                false,
+                LineBreaks::default(),
+            );
+
+            let labels: Vec<&str> = snapshot.toc().iter().map(|e| e.text.as_str()).collect();
+            assert_eq!(labels, [label], "{source:?}");
+        }
+    }
+
+    #[test]
     fn document_snapshot_derives_render_raw_toc_and_find_from_one_source() {
         let dir = tempdir().unwrap();
         let file = dir.path().join("a.md");

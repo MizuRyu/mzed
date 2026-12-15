@@ -168,7 +168,7 @@ struct TocEntry {
 }
 ```
 
-ToC は本文の描画（`render_document`）が見出しに `id` を付けるのと同じ場面で記録する。別にパースしないので、ToC の n 番目の `anchor` は本文の n 番目の見出しの `id` と必ず一致する（frontmatter の除外、生 HTML の escape、wikilink の展開も本文と同じ結果を見る）。WebView 側で再パースしない。
+ToC は本文の描画（`render_document`）が見出しに `id` を付けるのと同じ場面で記録する。別にパースしないので、ToC の n 番目の `anchor` は本文の n 番目の見出しの `id` と必ず一致する（frontmatter の除外、生 HTML の escape、wikilink の展開も本文と同じ結果を見る）。WebView 側で再パースしない。ToC の表示名は見出しの文字とコードを連ねたものから、本文が文字ではなく装飾として描くもの（許可リストの生 HTML タグ、`![[img|400]]` の幅の印 `mdo-width-<N>`）を除く。`id` はこれらを除く前の文字から作る（従来と同じ `id` を保つ）。
 
 採番は `toc::unique_anchor` で行う。GitHub と同じく、同名の見出しは `slug`・`slug-1`・`slug-2`… と採番し、採番した名前が既に使われていれば次の番号へ進む（`## 概要`・`## 概要`・`## 概要-1` は `概要`・`概要-1`・`概要-1-1`）。1 文書の中で `id` は重複しない。
 

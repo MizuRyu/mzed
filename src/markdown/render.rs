@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use super::toc::{level_to_u8, slugify, unique_anchor, TocEntry};
-use super::{alerts, frontmatter, raw_html, security};
+use super::{alerts, frontmatter, raw_html, security, wikilink};
 use serde::{Deserialize, Serialize};
 
 /// How a single newline inside a paragraph is rendered.
@@ -67,7 +67,7 @@ pub fn render_document(
     // tag. The ToC entry is recorded here too, so its anchor is this id.
     let mut anchor_counts: HashMap<String, usize> = HashMap::new();
     let mut toc: Vec<TocEntry> = Vec::new();
-    let mut heading: Option<(pulldown_cmark::HeadingLevel, Vec<Event>, String)> = None;
+    let mut heading: Option<(pulldown_cmark::HeadingLevel, Vec<Event>, HeadingText)> = None;
 
     for event in parser {
         // why: all user HTML was escaped above, so any HTML the re-parse yields
@@ -96,15 +96,15 @@ pub fn render_document(
                 events.push(Event::Text(t));
             }
             Event::Start(Tag::Heading { level, .. }) => {
-                heading = Some((level, Vec::new(), String::new()));
+                heading = Some((level, Vec::new(), HeadingText::default()));
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((level, inner, text)) = heading.take() {
-                    let text = text.trim();
-                    let anchor = unique_anchor(&slugify(text), &mut anchor_counts);
+                    let (plain, label) = text.finish();
+                    let anchor = unique_anchor(&slugify(plain.trim()), &mut anchor_counts);
                     toc.push(TocEntry {
                         level: level_to_u8(level),
-                        text: text.to_string(),
+                        text: label.trim().to_string(),
                         anchor: anchor.clone(),
                     });
                     events.push(Event::Start(Tag::Heading {
@@ -120,9 +120,7 @@ pub fn render_document(
             other => {
                 let other = security::sanitize_url_event(other);
                 if let Some((_, inner, text)) = heading.as_mut() {
-                    if let Event::Text(t) | Event::Code(t) = &other {
-                        text.push_str(t);
-                    }
+                    text.see(&other);
                     inner.push(other);
                 } else {
                     events.push(other);
@@ -143,6 +141,52 @@ pub fn render_document(
     }
     html::push_html(&mut out, events.into_iter());
     (out, toc)
+}
+
+/// A heading's text, gathered from its inner events. `plain` (every text and
+/// code span) names the anchor; `label` is the ToC entry, which leaves out
+/// what the body renders as markup rather than text: allow-listed raw HTML
+/// tags and an embed's width marker.
+#[derive(Default)]
+struct HeadingText {
+    plain: String,
+    label: String,
+    /// Text not yet in `label`. Tags are stripped from a whole run, since the
+    /// parser may split one tag across several text events.
+    prose: String,
+    in_image: bool,
+}
+
+impl HeadingText {
+    fn see(&mut self, event: &Event) {
+        match event {
+            Event::Start(Tag::Image { .. }) => self.in_image = true,
+            Event::End(TagEnd::Image) => self.in_image = false,
+            Event::Text(t) => {
+                self.plain.push_str(t);
+                if !(self.in_image && wikilink::embed_width(t).is_some()) {
+                    self.prose.push_str(t);
+                }
+            }
+            Event::Code(t) => {
+                self.plain.push_str(t);
+                self.end_prose();
+                self.label.push_str(t);
+            }
+            _ => {}
+        }
+    }
+
+    fn end_prose(&mut self) {
+        let prose = std::mem::take(&mut self.prose);
+        self.label.push_str(&raw_html::strip_allowed_tags(&prose));
+    }
+
+    /// The anchor's source text and the ToC label, untrimmed.
+    fn finish(mut self) -> (String, String) {
+        self.end_prose();
+        (self.plain, self.label)
+    }
 }
 
 /// Turn each `SoftBreak` into a `HardBreak`, except next to an allow-listed raw
