@@ -129,10 +129,10 @@ pub(crate) fn flush_before_exit(timeout: Duration, report: impl FnOnce(Flushed) 
         return;
     };
     queue.flush_before_exit(timeout, report, |work| {
-        std::thread::Builder::new()
+        // A failed spawn drops `work`, which flush_before_exit detects.
+        let _ = std::thread::Builder::new()
             .name("mzed-exit-flush".into())
-            .spawn(work)
-            .map(drop)
+            .spawn(work);
     });
 }
 
@@ -230,25 +230,33 @@ impl WriteQueue {
     /// outcome to `report`, returning within `timeout` plus [`REPORT_GRACE`]
     /// however long `report` takes. Reporting (logging to disk) has no time
     /// limit of its own, and a stalled disk must not hang quit.
-    fn flush_before_exit(
+    fn flush_before_exit<R: FnOnce(Flushed) + Send + 'static>(
         &self,
         timeout: Duration,
-        report: impl FnOnce(Flushed) + Send + 'static,
-        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+        report: R,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     ) {
+        // why: set before the helper exists. A save failing while it starts
+        // would otherwise count as heard by a UI task that never runs again.
+        self.exiting.store(true, Ordering::Relaxed);
+        let (handoff, handed) = std::sync::mpsc::channel::<R>();
         let (finished, returned) = std::sync::mpsc::channel();
         let queue = self.clone();
-        let spawned = spawn(Box::new(move || {
-            report(queue.flush(timeout));
-            let _ = finished.send(());
+        // A helper that failed to start was dropped with `handed`, so the
+        // send below hands `report` back instead.
+        spawn(Box::new(move || {
+            if let Ok(report) = handed.recv() {
+                report(queue.flush(timeout));
+                let _ = finished.send(());
+            }
         }));
-        match spawned {
+        match handoff.send(report) {
             Ok(()) => {
                 let _ = returned.recv_timeout(timeout + REPORT_GRACE);
             }
-            Err(_) => {
-                self.flush(timeout);
-            }
+            // why not bound it: with no thread to wait on, reporting here
+            // unbounded beats losing the outcome.
+            Err(std::sync::mpsc::SendError(report)) => report(self.flush(timeout)),
         }
     }
 }
@@ -484,9 +492,8 @@ mod tests {
         dir.join("blocker").join(name)
     }
 
-    fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    fn spawn_thread(work: Box<dyn FnOnce() + Send>) {
         thread::spawn(work);
-        Ok(())
     }
 
     #[test]
@@ -564,5 +571,67 @@ mod tests {
         assert!(watchdog.recv_timeout(Duration::from_secs(2)).is_ok());
         drop(release);
         drop(unblock);
+    }
+
+    #[test]
+    fn flush_before_exit_reports_a_write_that_failed_before_its_helper_started() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let queue = WriteQueue::spawn();
+        let dir = tempdir().unwrap();
+        let target = unwritable(dir.path(), "state.json");
+        let landed = dir.path().join("landed");
+        let (reported, outcome) = std::sync::mpsc::channel();
+
+        queue.flush_before_exit(
+            Duration::from_secs(30),
+            move |flushed| {
+                let _ = reported.send(flushed);
+            },
+            |work| {
+                // Quitting has begun, so the UI task awaiting this save never
+                // runs again; the save fails before the helper thread starts.
+                let writer = queue.clone();
+                let _pending =
+                    runtime.spawn(async move { writer.write(target, b"lost".to_vec()).await });
+                runtime.block_on(tokio::task::yield_now());
+                queue.write_detached(landed.clone(), Vec::new());
+                while !landed.exists() {
+                    thread::yield_now();
+                }
+                spawn_thread(work)
+            },
+        );
+
+        let flushed = outcome.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            matches!(&flushed, Flushed::Failed(f) if f.len() == 1),
+            "{flushed:?}"
+        );
+    }
+
+    #[test]
+    fn flush_before_exit_reports_even_if_its_helper_cannot_start() {
+        let queue = WriteQueue::spawn();
+        let dir = tempdir().unwrap();
+        queue.write_detached(unwritable(dir.path(), "pins.json"), b"lost".to_vec());
+        let (reported, outcome) = std::sync::mpsc::channel();
+
+        queue.flush_before_exit(
+            Duration::from_secs(30),
+            move |flushed| {
+                let _ = reported.send(flushed);
+            },
+            // Dropping the work is what a failed thread spawn does.
+            drop,
+        );
+
+        let flushed = outcome.try_recv();
+        assert!(
+            matches!(&flushed, Ok(Flushed::Failed(f)) if f.len() == 1),
+            "{flushed:?}"
+        );
     }
 }
