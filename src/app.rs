@@ -471,15 +471,28 @@ pub fn run() {
             Config::new()
                 .with_menu(build_menu())
                 .with_window(window)
-                .with_custom_event_handler(|event, _| {
-                    if let dioxus::desktop::tao::event::Event::Opened { urls } = event {
-                        route_finder_open(
-                            urls.iter().filter_map(|u| u.to_file_path().ok()).collect(),
-                        );
-                    }
+                .with_custom_event_handler(|event, _| match event {
+                    dioxus::desktop::tao::event::Event::Opened { urls } => route_finder_open(
+                        urls.iter().filter_map(|u| u.to_file_path().ok()).collect(),
+                    ),
+                    dioxus::desktop::tao::event::Event::LoopDestroyed => flush_before_quit(),
+                    _ => {}
                 }),
         )
         .launch(App);
+}
+
+/// How long quitting may wait for queued session and pin writes. A healthy
+/// write takes milliseconds; the cap keeps a stalled disk from hanging Cmd+Q.
+const QUIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// why: tao sends `LoopDestroyed` from `applicationWillTerminate`, and the
+/// process exits as soon as it returns, killing the writer thread with any
+/// queued tab or pin write still in it.
+fn flush_before_quit() {
+    if !services::persistence::flush(QUIT_FLUSH_TIMEOUT) {
+        logging::app("persistence: quit before queued writes finished");
+    }
 }
 
 /// `mzed --pin <file>...`: hand the pins to a running primary and exit, or,

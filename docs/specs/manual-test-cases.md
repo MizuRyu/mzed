@@ -673,6 +673,16 @@ allowlist 方式で再構築する安全な生 HTML サブセット（`<img>` / 
 | **備考** | `frontmatter_default_open`（既定 false）。`mzed serve` はサーバ起動時の設定値を使う |
 | **自動化済み** | `src/markdown/frontmatter.rs` の `open指定でのみdetailsが展開状態になる` |
 
+### SES-10 ピン直後と退場直後の Cmd+Q で保存が残る
+
+| 項目 | 内容 |
+|---|---|
+| **前提** | mzed 起動中。md を 2 つ以上タブで開いている |
+| **手順** | 1. `mzed --pin a.md` の直後に Cmd+Q する。2. 再起動して、タブを開いたまま Cmd+W で最後のタブを閉じ（ウィンドウ退場）、すぐ Cmd+Q する。3. 再起動する |
+| **期待結果** | 1. 再起動後に `a.md` のピンが残っている（`pins.json` に載っている）。2〜3. 退場直前に開いていたタブが復元される。Cmd+Q は 2 秒以上固まらない |
+| **備考** | 守るのは書き込みキューに積み終えた保存だけ。タブを開いて 300ms 以内の Cmd+Q は、デバウンス中のため保存されない（→ 07 の「ウィンドウの退場」） |
+| **自動化済み** | `src/services/persistence.rs` の `detached_writes_land_before_exit`・`slow_write_lands_before_exit`・`write_after_a_failed_write_lands_before_exit`・`flush_gives_up_after_its_timeout`（終了フックの配線自体は手動で確認） |
+
 ---
 
 ## sync 固定トグル（SYN）
